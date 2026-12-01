@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>序列帧播放器 · Canvas drawImage</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; grid-template-columns: 260px 1fr;
+    background: #0f1115; color: #e6e8ee;
+    font: 14px/1.5 ui-sans-serif, system-ui, "Microsoft YaHei", sans-serif;
+  }
+  aside { padding: 20px; border-right: 1px solid #23262f; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 15px; margin: 0 0 4px; font-weight: 600; letter-spacing: .3px; }
+  label { display: block; font-size: 12px; color: #9aa1b2; margin-bottom: 4px; }
+  input[type=file] { width: 100%; font-size: 12px; color: #9aa1b2; }
+  select, input[type=number] { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #2c3039; background: #171a21; color: #e6e8ee; }
+  .row { display: flex; gap: 10px; }
+  .row > div { flex: 1; }
+  .hint { font-size: 12px; color: #6f7686; margin-top: auto; line-height: 1.6; }
+  main { display: grid; place-items: center; padding: 24px; }
+  #stage { background: #15181f url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect width='12' height='12' fill='%231b1f27'/><rect x='12' y='12' width='12' height='12' fill='%231b1f27'/></svg>") repeat; border-radius: 10px; border: 1px solid #23262f; }
+  .badge { font-size: 12px; color: #7f8798; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>序列帧播放器</h1>
+  <div class="badge">Canvas drawImage · 支持多图集分页</div>
+
+  <div>
+    <label>atlas.json</label>
+    <input id="json" type="file" accept="application/json,.json">
+  </div>
+  <div>
+    <label>图集图片（可多选，按 01、02… 顺序）</label>
+    <input id="img" type="file" accept="image/*" multiple>
+  </div>
+  <div>
+    <label>帧组</label>
+    <select id="group"><option value="__all">全部帧</option></select>
+  </div>
+  <div class="row">
+    <div><label>fps</label><input id="fps" type="number" value="15" min="1" max="60"></div>
+    <div><label>缩放</label><input id="scale" type="number" value="1" min="0.1" max="8" step="0.1"></div>
+  </div>
+  <div class="row">
+    <div><label>镜像</label><select id="flip"><option value="1">关</option><option value="-1">开</option></select></div>
+    <div><label>循环</label><select id="loop"><option value="1">开</option><option value="0">关</option></select></div>
+  </div>
+  <p class="hint">先选 atlas.json，再选图集 PNG。也可以把两个文件一起拖进窗口。</p>
+</aside>
+<main><canvas id="stage" width="512" height="512"></canvas></main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const canvas = $('stage');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = true;
+
+let manifest = null;
+let sheets = [];        // [{ file, img, cols, rows, count, first }]
+let frames = [];        // 当前组的全局帧索引
+let cursor = 0;
+let acc = 0;
+let last = 0;
+
+function locate(g) {
+  for (const s of sheets) {
+    if (g >= s.first && g < s.first + s.count) return { sheet: s, local: g - s.first };
+  }
+  return null;
+}
+
+function flatten(ranges) {
+  const out = [];
+  for (const [a, b] of ranges) for (let i = a; i <= b; i++) out.push(i);
+  return out;
+}
+
+function buildGroups() {
+  const sel = $('group');
+  sel.innerHTML = '<option value="__all">全部帧</option>';
+  const groups = manifest.groups || {};
+  for (const name of Object.keys(groups)) {
+    const o = document.createElement('option');
+    o.value = name;
+    o.textContent = `${name}${groups[name].loop === false ? ' · 单次' : ''}`;
+    sel.appendChild(o);
+  }
+  sel.value = groups.idle ? 'idle' : '__all';
+  applyGroup();
+}
+
+function applyGroup() {
+  const name = $('group').value;
+  if (name === '__all') {
+    frames = Array.from({ length: manifest.frameCount }, (_, i) => i);
+    $('loop').value = '1';
+  } else {
+    const g = manifest.groups[name];
+    frames = flatten(g.ranges);
+    $('loop').value = g.loop === false ? '0' : '1';
+  }
+  cursor = 0;
+  const first = locate(frames[0]);
+  if (first) {
+    canvas.width = manifest.frameWidth;
+    canvas.height = manifest.frameHeight;
+    canvas.style.width = `${manifest.frameWidth * Number($('scale').value)}px`;
+    canvas.style.height = `${manifest.frameHeight * Number($('scale').value)}px`;
+  }
+}
+
+function draw() {
+  if (!manifest || frames.length === 0) return;
+  const g = frames[cursor];
+  const hit = locate(g);
+  if (!hit || !hit.sheet.img) return;
+  const { sheet, local } = hit;
+  const sx = (local % sheet.cols) * manifest.frameWidth;
+  const sy = Math.floor(local / sheet.cols) * manifest.frameHeight;
+  const w = manifest.frameWidth, h = manifest.frameHeight;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  if ($('flip').value === '-1') {
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(sheet.img, sx, sy, w, h, 0, 0, w, h);
+  ctx.restore();
+}
+
+function tick(t) {
+  if (!last) last = t;
+  const dt = (t - last) / 1000;
+  last = t;
+  if (manifest && frames.length) {
+    const fps = Math.max(1, Number($('fps').value) || 15);
+    acc += dt;
+    const step = 1 / fps;
+    while (acc >= step) {
+      acc -= step;
+      if (cursor + 1 >= frames.length) {
+        if ($('loop').value === '1') cursor = 0;
+      } else {
+        cursor++;
+      }
+    }
+    draw();
+  }
+  requestAnimationFrame(tick);
+}
+
+async function load(jsonFile, imgFiles) {
+  manifest = JSON.parse(await jsonFile.text());
+  if ($('fps').value === '' || $('fps').dataset.auto !== '0') $('fps').value = manifest.fps || 15;
+
+  sheets = manifest.sheets.map((s) => ({ ...s, img: null }));
+  const sorted = [...imgFiles].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (let i = 0; i < sheets.length && i < sorted.length; i++) {
+    const img = new Image();
+    img.src = URL.createObjectURL(sorted[i]);
+    await img.decode();
+    sheets[i].img = img;
+  }
+  buildGroups();
+}
+
+$('json').addEventListener('change', (e) => { window.__json = e.target.files[0]; tryLoad(); });
+$('img').addEventListener('change', (e) => { window.__img = [...e.target.files]; tryLoad(); });
+function tryLoad() {
+  if (window.__json && window.__img?.length) load(window.__json, window.__img).catch(console.error);
+}
+
+$('group').addEventListener('change', applyGroup);
+$('scale').addEventListener('input', () => {
+  if (!manifest) return;
+  const s = Number($('scale').value) || 1;
+  canvas.style.width = `${manifest.frameWidth * s}px`;
+  canvas.style.height = `${manifest.frameHeight * s}px`;
+});
+$('fps').addEventListener('input', () => { $('fps').dataset.auto = '0'; });
+
+// 拖拽加载
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const files = [...e.dataTransfer.files];
+  const json = files.find((f) => f.name.endsWith('.json'));
+  const imgs = files.filter((f) => f.type.startsWith('image/'));
+  if (json) window.__json = json;
+  if (imgs.length) window.__img = imgs;
+  tryLoad();
+});
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

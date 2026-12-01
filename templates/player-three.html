@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>序列帧播放器 · Three.js UV</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: #0f1115; color: #e6e8ee;
+         font: 14px/1.5 ui-sans-serif, system-ui, "Microsoft YaHei", sans-serif; }
+  #panel { position: fixed; top: 16px; left: 16px; width: 240px; padding: 16px; border-radius: 10px;
+           background: #15181fcc; border: 1px solid #23262f; backdrop-filter: blur(8px); display: flex; flex-direction: column; gap: 12px; }
+  label { font-size: 12px; color: #9aa1b2; display: block; margin-bottom: 4px; }
+  input[type=file] { width: 100%; font-size: 12px; color: #9aa1b2; }
+  select, input[type=number] { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #2c3039;
+                               background: #171a21; color: #e6e8ee; }
+  .row { display: flex; gap: 8px; }
+  .row > div { flex: 1; }
+  .hint { font-size: 12px; color: #6f7686; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <strong style="font-size:13px">Three.js UV 播放</strong>
+  <div><label>atlas.json</label><input id="json" type="file" accept=".json,application/json"></div>
+  <div><label>图集图片（按顺序多选）</label><input id="imgs" type="file" accept="image/*" multiple></div>
+  <div><label>帧组</label><select id="group"></select></div>
+  <div class="row">
+    <div><label>fps</label><input id="fps" type="number" value="15" min="1" max="60"></div>
+    <div><label>循环</label><select id="loop"><option value="1">开</option><option value="0">关</option></select></div>
+  </div>
+  <p class="hint">纹理原点在左下，行号需翻转：<code>1-(row+1)/rows</code>。</p>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+const $ = (id) => document.getElementById(id);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+
+let mesh = null;
+let manifest = null;
+const textures = new Map();   // sheet index → THREE.Texture
+let frames = [];
+let cursor = 0;
+let acc = 0;
+let last = 0;
+
+function flatten(ranges) {
+  const out = [];
+  for (const [a, b] of ranges) for (let i = a; i <= b; i++) out.push(i);
+  return out;
+}
+
+function locate(g) {
+  for (let i = 0; i < manifest.sheets.length; i++) {
+    const s = manifest.sheets[i];
+    if (g >= s.first && g < s.first + s.count) return { sheetIndex: i, sheet: s, local: g - s.first };
+  }
+  return null;
+}
+
+function buildMesh() {
+  const { frameWidth: w, frameHeight: h } = manifest;
+  const aspect = w / h;
+  const height = 3;
+  const geo = new THREE.PlaneGeometry(height * aspect, height);
+  const mat = new THREE.MeshBasicMaterial({ transparent: true });
+  mesh = new THREE.Mesh(geo, mat);
+  scene.add(mesh);
+}
+
+function applyFrame() {
+  if (!mesh || frames.length === 0) return;
+  const hit = locate(frames[cursor]);
+  if (!hit) return;
+  const tex = textures.get(hit.sheetIndex);
+  if (!tex) return;
+
+  const { cols, rows } = hit.sheet;
+  const col = hit.local % cols;
+  const row = Math.floor(hit.local / cols);
+
+  tex.repeat.set(1 / cols, 1 / rows);
+  // Three.js 纹理原点在左下：第 0 行在 UV 顶部
+  tex.offset.set(col / cols, 1 - (row + 1) / rows);
+  tex.needsUpdate = true;
+
+  if (mesh.material.map !== tex) {
+    mesh.material.map = tex;
+    mesh.material.needsUpdate = true;
+  }
+}
+
+async function load(jsonFile, imgFiles) {
+  manifest = JSON.parse(await jsonFile.text());
+  $('fps').value = manifest.fps || 15;
+
+  const loader = new THREE.TextureLoader();
+  const sorted = [...imgFiles].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  for (let i = 0; i < manifest.sheets.length; i++) {
+    const url = URL.createObjectURL(sorted[i]);
+    const tex = await loader.loadAsync(url);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    textures.set(i, tex);
+  }
+
+  if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); mesh.material.dispose(); }
+  buildMesh();
+
+  const sel = $('group');
+  sel.innerHTML = '';
+  for (const [name, g] of Object.entries(manifest.groups || {})) {
+    const o = document.createElement('option');
+    o.value = name;
+    o.textContent = `${name}${g.loop === false ? ' · 单次' : ''}`;
+    sel.appendChild(o);
+  }
+  if (!sel.options.length) {
+    const o = document.createElement('option');
+    o.value = '__all'; o.textContent = '全部帧';
+    sel.appendChild(o);
+  }
+  sel.value = manifest.groups?.idle ? 'idle' : sel.options[0].value;
+  applyGroup();
+}
+
+function applyGroup() {
+  const name = $('group').value;
+  if (name === '__all') {
+    frames = Array.from({ length: manifest.frameCount }, (_, i) => i);
+    $('loop').value = '1';
+  } else {
+    const g = manifest.groups[name];
+    frames = flatten(g.ranges);
+    $('loop').value = g.loop === false ? '0' : '1';
+  }
+  cursor = 0;
+  applyFrame();
+}
+
+function tick(t) {
+  if (!last) last = t;
+  const dt = (t - last) / 1000;
+  last = t;
+
+  if (manifest && frames.length) {
+    const fps = Math.max(1, Number($('fps').value) || 15);
+    acc += dt;
+    while (acc >= 1 / fps) {
+      acc -= 1 / fps;
+      if (cursor + 1 >= frames.length) {
+        if ($('loop').value === '1') cursor = 0;
+      } else cursor++;
+    }
+    applyFrame();
+  }
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+$('json').addEventListener('change', (e) => { window.__json = e.target.files[0]; tryLoad(); });
+$('imgs').addEventListener('change', (e) => { window.__img = [...e.target.files]; tryLoad(); });
+function tryLoad() {
+  if (window.__json && window.__img?.length) load(window.__json, window.__img).catch(console.error);
+}
+$('group').addEventListener('change', applyGroup);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

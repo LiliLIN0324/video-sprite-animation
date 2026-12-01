@@ -1,0 +1,10 @@
+node_modules/
+frames/
+atlas-*.png
+atlas.json
+*.mp4
+*.mov
+*.webm
+audio.mp3
+.DS_Store
+Thumbs.db
